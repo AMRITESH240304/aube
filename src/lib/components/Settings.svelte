@@ -345,12 +345,12 @@
       {#if llm.provider === "ollama"}
         <span class="block text-zinc-500">
           Uses {llm.model || "your chosen Ollama model"} to remove fillers, apply corrections, and fix
-          punctuation before pasting.
+          punctuation when no text field is focused and dictation goes to the clipboard.
         </span>
       {:else}
         <span class="block text-zinc-500">
-          Removes "um"s and repeated words, applies corrections like "no, Wednesday", and fixes punctuation. Runs on this
-          Mac.
+          When no text field is focused and dictation goes to the clipboard, removes "um"s and repeated words, applies
+          corrections like "no, Wednesday", and fixes punctuation. Runs on this Mac.
         </span>
       {/if}
     </span>
