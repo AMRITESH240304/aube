@@ -182,7 +182,13 @@ func cleanupUnavailableReason() -> String? {
 }
 
 enum Phase {
-    case listening, tidying, done, fixed
+    case listening, tidying, done
+}
+
+let retained = SpeechAnalyzer.Options(priority: .userInitiated, modelRetention: .processLifetime)
+
+func makeTranscriber(_ locale: Locale) -> SpeechTranscriber {
+    SpeechTranscriber(locale: locale, transcriptionOptions: [], reportingOptions: [.volatileResults, .fastResults], attributeOptions: [])
 }
 
 final class Overlay: ObservableObject {
@@ -244,15 +250,14 @@ struct NotchView: View {
         switch overlay.phase {
         case .listening: "Listening"
         case .tidying: "Tidying up"
-        case .done: "Pasted"
-        case .fixed: "Edited"
+        case .done: "Copied"
         }
     }
 
     var shown: String {
         switch overlay.phase {
         case .listening: overlay.heard
-        case .tidying, .done, .fixed: overlay.tidied.isEmpty ? overlay.heard : overlay.tidied
+        case .tidying, .done: overlay.tidied.isEmpty ? overlay.heard : overlay.tidied
         }
     }
 
@@ -383,10 +388,10 @@ final class Listening {
     private(set) var pending = ""
 
     init(locale: Locale, format: AVAudioFormat, onHeard: @escaping (Listening) -> Void, onLevel: @escaping (CGFloat) -> Void) throws {
-        let transcriber = SpeechTranscriber(locale: locale, transcriptionOptions: [], reportingOptions: [.volatileResults], attributeOptions: [])
+        let transcriber = makeTranscriber(locale)
         let (inputs, feed) = AsyncStream<AnalyzerInput>.makeStream()
         self.feed = feed
-        analyzer = SpeechAnalyzer(modules: [transcriber])
+        analyzer = SpeechAnalyzer(modules: [transcriber], options: retained)
 
         let input = engine.inputNode
         let micFormat = input.outputFormat(forBus: 0)
@@ -475,6 +480,10 @@ final class Dictation {
     var typed = ""
     var lastPaste = 0
     var typedIn: pid_t?
+    var live = false
+    var shown = ""
+    var target = ""
+    var typing: Timer?
     var liveTidy: Task<Void, Never>?
     var tidiedLive: (from: String, to: String)?
 
@@ -506,7 +515,7 @@ final class Dictation {
             return report()
         }
         locale = supported
-        let transcriber = SpeechTranscriber(locale: supported, transcriptionOptions: [], reportingOptions: [.volatileResults], attributeOptions: [])
+        let transcriber = makeTranscriber(supported)
         do {
             await makeRoom(for: supported)
             if let request = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
@@ -517,6 +526,11 @@ final class Dictation {
             return report()
         }
         format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber])
+        if let format {
+            let warm = SpeechAnalyzer(modules: [makeTranscriber(supported)], options: retained)
+            try? await warm.prepareToAnalyze(in: format)
+            await warm.cancelAndFinishNow()
+        }
         if key == .fn {
             let usage = UserDefaults(suiteName: "com.apple.HIToolbox")?.object(forKey: "AppleFnUsageType") as? Int
             status.fnConflict = usage != 0
@@ -551,6 +565,13 @@ final class Dictation {
 
     func listen() {
         guard monitors.isEmpty else { return }
+        NSWorkspace.shared.frontmostApplication.map(exposeText)
+        monitors.append(NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+            MainActor.assumeIsolated { self?.exposeText(of: app) }
+        })
         if let monitor = NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged, handler: { event in
             MainActor.assumeIsolated { self.flagsChanged(event) }
         }) {
@@ -586,6 +607,14 @@ final class Dictation {
     func begin() {
         guard listening == nil, !finishing, let format else { return }
         pressedAt = Date()
+        live = typingTarget()
+        let app = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        if app != typedIn {
+            typed = ""
+            typedIn = app
+        }
+        shown = ""
+        target = ""
         notch.overlay.heard = ""
         notch.overlay.tidied = ""
         notch.overlay.phase = .listening
@@ -605,10 +634,19 @@ final class Dictation {
             status.error = error.localizedDescription
             return report()
         }
+        if live { return }
         if tidies, case .apple = engine {
             LanguageModelSession(instructions: tidyInstructions).prewarm()
         }
-        let reveal = DispatchWorkItem { [weak self] in self?.notch.show() }
+        let reveal = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            if typingTarget() {
+                live = true
+                if let listening { heard(listening) }
+            } else {
+                notch.show()
+            }
+        }
         revealing = reveal
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: reveal)
     }
@@ -617,7 +655,78 @@ final class Dictation {
         spokenEdits ? applySpokenEdits(chunks) : chunks.joined().trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    func exposeText(of app: NSRunningApplication) {
+        let element = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(element, 0.25)
+        AXUIElementSetAttributeValue(element, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        if isChromium(app) {
+            AXUIElementSetAttributeValue(element, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+        }
+    }
+
+    func isChromium(_ app: NSRunningApplication) -> Bool {
+        guard let frameworks = app.bundleURL?.appendingPathComponent("Contents/Frameworks").path,
+              let names = try? FileManager.default.contentsOfDirectory(atPath: frameworks)
+        else { return false }
+        return names.contains { name in
+            name.hasSuffix("Framework.framework") && ["Chrome", "Chromium", "Edge", "Brave", "Vivaldi", "Opera"].contains { name.contains($0) }
+        }
+    }
+
+    func typingTarget() -> Bool {
+        guard let app = NSWorkspace.shared.frontmostApplication else { return false }
+        let element = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(element, 0.25)
+        var focused: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXFocusedUIElementAttribute as CFString, &focused) == .success,
+              let focused, CFGetTypeID(focused) == AXUIElementGetTypeID()
+        else { return false }
+        let field = focused as! AXUIElement
+        var role: CFTypeRef?
+        AXUIElementCopyAttributeValue(field, kAXRoleAttribute as CFString, &role)
+        if let role = role as? String, ["AXTextField", "AXTextArea", "AXComboBox"].contains(role) { return true }
+        var range: CFTypeRef?
+        var settable = DarwinBoolean(false)
+        return AXUIElementCopyAttributeValue(field, kAXSelectedTextRangeAttribute as CFString, &range) == .success
+            || (AXUIElementIsAttributeSettable(field, kAXValueAttribute as CFString, &settable) == .success && settable.boolValue)
+    }
+
+    func aim(at text: String) {
+        let gap = typed.last.map { !$0.isWhitespace } == true && text.first?.isWhitespace == false
+        target = text.isEmpty ? "" : (gap ? " " : "") + text
+        guard typing == nil else { return }
+        typing = Timer.scheduledTimer(withTimeInterval: 0.06, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.typeNextWord() }
+        }
+    }
+
+    func typeNextWord() {
+        let (erase, word) = nextWord(from: shown, to: target)
+        if erase > 0 {
+            press(deleteKey, times: erase)
+            shown.removeLast(erase)
+        }
+        guard !word.isEmpty else {
+            typing?.invalidate()
+            typing = nil
+            return
+        }
+        type(word)
+        shown += word
+    }
+
+    func catchUp() {
+        while shown != target { typeNextWord() }
+        typing?.invalidate()
+        typing = nil
+    }
+
     func heard(_ listening: Listening) {
+        if live {
+            var text = written(listening.settled)
+            append(Substring(listening.pending), to: &text)
+            return aim(at: text)
+        }
         let text = written(listening.settled)
         var preview = text
         if let tidiedLive, text.hasPrefix(tidiedLive.from) {
@@ -641,6 +750,8 @@ final class Dictation {
     }
 
     func abandon() {
+        typing?.invalidate()
+        typing = nil
         revealing?.cancel()
         listening?.cancel()
         listening = nil
@@ -657,36 +768,10 @@ final class Dictation {
         notch.overlay.quiet()
         Task {
             let chunks = await listening.finish()
-            let units = chunks.flatMap(sentences)
-            let edits = units.compactMap { Edit($0) }
-            let onlyEdits = voiceFixes && !units.isEmpty && edits.count == units.count
-            if onlyEdits, fixTyped(edits) {
-                notch.overlay.tidied = edits.count == 1 ? edits[0].done : "Made \(edits.count) edits"
-                notch.overlay.phase = .fixed
-                try? await Task.sleep(for: .seconds(0.9))
-            } else if onlyEdits, !edits.contains(where: { if case .phrase = $0 { true } else { false } }) {
-                notch.overlay.tidied = "Nothing to remove"
-                notch.overlay.phase = .fixed
-                try? await Task.sleep(for: .seconds(0.9))
+            if live {
+                finishTyping(chunks)
             } else {
-                var text = written(chunks)
-                notch.overlay.heard = text
-                if tidies, text.contains(where: \.isLetter) {
-                    if let running = liveTidy {
-                        _ = await within(tidyTimeout) { await running.value; return true }
-                    }
-                    if let tidiedLive, tidiedLive.from == text {
-                        text = tidiedLive.to
-                    } else if let tidied = await within(tidyTimeout, { await tidy(text) }) {
-                        text = keepingBreaks(of: text, around: tidied)
-                    }
-                    notch.overlay.tidied = text
-                }
-                if !text.isEmpty {
-                    paste(text)
-                    notch.overlay.phase = .done
-                    try? await Task.sleep(for: .seconds(0.6))
-                }
+                await finishInPopup(chunks)
             }
             self.listening = nil
             finishing = false
@@ -694,26 +779,40 @@ final class Dictation {
         }
     }
 
-    func paste(_ text: String) {
-        let app = NSWorkspace.shared.frontmostApplication?.processIdentifier
-        if app != typedIn {
-            typed = ""
-            typedIn = app
+    func finishTyping(_ chunks: [String]) {
+        let units = chunks.flatMap(sentences)
+        let edits = units.compactMap { Edit($0) }
+        if voiceFixes, !units.isEmpty, edits.count == units.count {
+            aim(at: "")
+            catchUp()
+            _ = fixTyped(edits)
+            return
         }
-        var text = text
-        if let last = typed.last, !last.isWhitespace, text.first?.isWhitespace == false {
-            text = " " + text
-        }
-        put(text)
-        typed += text
-        lastPaste = text.count
+        aim(at: written(chunks))
+        catchUp()
+        typed += shown
+        lastPaste = shown.count
     }
 
-    func put(_ text: String) {
-        let board = NSPasteboard.general
-        board.clearContents()
-        board.setString(text, forType: .string)
-        press(vKey, .maskCommand)
+    func finishInPopup(_ chunks: [String]) async {
+        var text = written(chunks)
+        notch.overlay.heard = text
+        if tidies, text.contains(where: \.isLetter) {
+            if let running = liveTidy {
+                _ = await within(tidyTimeout) { await running.value; return true }
+            }
+            if let tidiedLive, tidiedLive.from == text {
+                text = tidiedLive.to
+            } else if let tidied = await within(tidyTimeout, { await tidy(text) }) {
+                text = keepingBreaks(of: text, around: tidied)
+            }
+            notch.overlay.tidied = text
+        }
+        guard !text.isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        notch.overlay.phase = .done
+        try? await Task.sleep(for: .seconds(0.9))
     }
 
     func fixTyped(_ edits: [Edit]) -> Bool {
@@ -744,10 +843,28 @@ final class Dictation {
         press(deleteKey, times: typed.count - same)
         let added = String(text.dropFirst(same))
         if !added.isEmpty {
-            put(added)
+            type(added)
         }
         typed = text
         lastPaste = 0
+    }
+
+    func type(_ text: String) {
+        let source = CGEventSource(stateID: .combinedSessionState)
+        for (index, line) in text.components(separatedBy: "\n").enumerated() {
+            if index > 0 { press(returnKey, .maskShift) }
+            let characters = Array(line)
+            for start in stride(from: 0, to: characters.count, by: 10) {
+                var units = Array(String(characters[start..<min(start + 10, characters.count)]).utf16)
+                for keyDown in [true, false] {
+                    let event = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: keyDown)
+                    event?.flags = []
+                    event?.keyboardSetUnicodeString(stringLength: units.count, unicodeString: &units)
+                    event?.setIntegerValueField(.eventSourceUserData, value: sentByAube)
+                    event?.post(tap: .cghidEventTap)
+                }
+            }
+        }
     }
 
     func press(_ key: CGKeyCode, _ flags: CGEventFlags = [], times: Int = 1) {

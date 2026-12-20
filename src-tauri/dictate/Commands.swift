@@ -2,7 +2,7 @@ import CoreGraphics
 import Foundation
 
 let sentByAube: Int64 = 0x41_75_62_65
-let vKey: CGKeyCode = 9
+let returnKey: CGKeyCode = 36
 let deleteKey: CGKeyCode = 51
 
 enum Edit: Equatable {
@@ -36,6 +36,14 @@ enum Edit: Equatable {
         case .phrase(let words): "Removed “\(words.joined(separator: " "))”"
         }
     }
+}
+
+func nextWord(from shown: String, to target: String) -> (erase: Int, word: String) {
+    let kept = zip(shown, target).prefix { $0 == $1 }.count
+    let rest = target.dropFirst(kept)
+    let start = rest.firstIndex { !$0.isWhitespace } ?? rest.endIndex
+    let end = rest[start...].firstIndex(where: \.isWhitespace) ?? rest.endIndex
+    return (shown.count - kept, String(rest[..<end]))
 }
 
 func edited(_ text: String, by edit: Edit) -> String? {
