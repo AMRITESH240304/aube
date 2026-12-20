@@ -69,7 +69,7 @@ guard let locale = await SpeechTranscriber.supportedLocale(equivalentTo: request
 let transcriber = SpeechTranscriber(
     locale: locale,
     transcriptionOptions: [],
-    reportingOptions: [.volatileResults],
+    reportingOptions: [.volatileResults, .fastResults],
     attributeOptions: [.audioTimeRange]
 )
 do {
@@ -153,7 +153,8 @@ let results = Task {
 }
 
 do {
-    let analyzer = SpeechAnalyzer(modules: [transcriber])
+    let analyzer = SpeechAnalyzer(modules: [transcriber], options: .init(priority: .userInitiated, modelRetention: .lingering))
+    try await analyzer.prepareToAnalyze(in: analyzerFormat)
     if let end = try await analyzer.analyzeSequence(inputs) {
         try await analyzer.finalizeAndFinish(through: end)
     } else {

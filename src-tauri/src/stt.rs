@@ -32,6 +32,7 @@ use crate::{
 const SPEAKERS: [(&str, Channel); 2] = [("You", Channel::Mic), ("Them", Channel::Call)];
 
 const AUTO: &str = "auto";
+const OFFERED: [&str; 2] = ["en", "hi"];
 const GUESSES: &str = "detected-languages";
 
 const SPEECH_BEFORE_LOCKING: usize = 30 * lid::RATE;
@@ -573,7 +574,8 @@ impl Language {
 
 fn languages() -> Result<Vec<Language>> {
     let output = sidecar()?.arg("--languages").output().map_err(err)?;
-    serde_json::from_slice(&output.stdout).map_err(err)
+    let all: Vec<Language> = serde_json::from_slice(&output.stdout).map_err(err)?;
+    Ok(all.into_iter().filter(|l| OFFERED.contains(&l.code())).collect())
 }
 
 // Both run off the main thread: downloading a language takes a while.
