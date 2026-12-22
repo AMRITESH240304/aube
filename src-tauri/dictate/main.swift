@@ -200,6 +200,7 @@ final class Overlay: ObservableObject {
     @Published var tidied = ""
     @Published var levels = [CGFloat](repeating: 0, count: Overlay.bars)
     @Published var note: String?
+    @Published var both = false
     @Published var notch = CGSize(width: 200, height: 32)
 
     func hear(_ level: CGFloat) {
@@ -248,7 +249,7 @@ struct NotchView: View {
 
     var status: String {
         switch overlay.phase {
-        case .listening: "Listening"
+        case .listening: overlay.both ? "Mic + system" : "Listening"
         case .tidying: "Tidying up"
         case .done: "Copied"
         }
@@ -379,85 +380,189 @@ final class Notch {
     }
 }
 
-final class Listening {
-    private let engine = AVAudioEngine()
+struct Capture: Encodable {
+    let capture: Bool
+}
+
+let pipeFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000, channels: 1, interleaved: false)!
+let endOfAudio: UInt8 = 2
+
+func convert(_ buffer: AVAudioPCMBuffer, with converter: AVAudioConverter) -> AVAudioPCMBuffer? {
+    let format = converter.outputFormat
+    let capacity = AVAudioFrameCount(Double(buffer.frameLength) * format.sampleRate / buffer.format.sampleRate) + 1
+    guard let converted = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity) else { return nil }
+    var given = false
+    var error: NSError?
+    converter.convert(to: converted, error: &error) { _, status in
+        if given {
+            status.pointee = .noDataNow
+            return nil
+        }
+        given = true
+        status.pointee = .haveData
+        return buffer
+    }
+    return error == nil && converted.frameLength > 0 ? converted : nil
+}
+
+func level(of buffer: AVAudioPCMBuffer) -> CGFloat? {
+    guard let samples = buffer.floatChannelData?[0], buffer.frameLength > 0 else { return nil }
+    var sum: Float = 0
+    for i in 0..<Int(buffer.frameLength) { sum += samples[i] * samples[i] }
+    return CGFloat(min(sqrt(sum / Float(buffer.frameLength)) * 8, 1))
+}
+
+final class Ear {
     private let feed: AsyncStream<AnalyzerInput>.Continuation
     private let analyzer: SpeechAnalyzer
+    private let converter: AVAudioConverter
     private var results: Task<Void, Never>?
-    private(set) var settled: [String] = []
-    private(set) var pending = ""
+    var onHeard: () -> Void = {}
+    private(set) var settled: [(start: Double, text: String)] = []
+    private(set) var pending: (start: Double, text: String)?
 
-    init(locale: Locale, format: AVAudioFormat, onHeard: @escaping (Listening) -> Void, onLevel: @escaping (CGFloat) -> Void) throws {
+    init(locale: Locale, from source: AVAudioFormat, to format: AVAudioFormat) throws {
+        guard let converter = AVAudioConverter(from: source, to: format) else {
+            throw NSError(domain: "aube", code: 1, userInfo: [NSLocalizedDescriptionKey: "Couldn't set up audio for dictation."])
+        }
+        self.converter = converter
         let transcriber = makeTranscriber(locale)
         let (inputs, feed) = AsyncStream<AnalyzerInput>.makeStream()
         self.feed = feed
         analyzer = SpeechAnalyzer(modules: [transcriber], options: retained)
-
-        let input = engine.inputNode
-        let micFormat = input.outputFormat(forBus: 0)
-        guard micFormat.sampleRate > 0, let converter = AVAudioConverter(from: micFormat, to: format) else {
-            throw NSError(domain: "aube", code: 1, userInfo: [NSLocalizedDescriptionKey: "No microphone found."])
-        }
-        input.installTap(onBus: 0, bufferSize: 1024, format: micFormat) { buffer, _ in
-            if let samples = buffer.floatChannelData?[0], buffer.frameLength > 0 {
-                var sum: Float = 0
-                for i in 0..<Int(buffer.frameLength) { sum += samples[i] * samples[i] }
-                let level = CGFloat(min(sqrt(sum / Float(buffer.frameLength)) * 8, 1))
-                DispatchQueue.main.async { onLevel(level) }
-            }
-            let capacity = AVAudioFrameCount(Double(buffer.frameLength) * format.sampleRate / micFormat.sampleRate) + 1
-            guard let converted = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity) else { return }
-            var given = false
-            var error: NSError?
-            converter.convert(to: converted, error: &error) { _, status in
-                if given {
-                    status.pointee = .noDataNow
-                    return nil
-                }
-                given = true
-                status.pointee = .haveData
-                return buffer
-            }
-            if error == nil, converted.frameLength > 0 {
-                feed.yield(AnalyzerInput(buffer: converted))
-            }
-        }
-        try engine.start()
-
         let analyzer = analyzer
         results = Task { @MainActor [weak self] in
             Task { try? await analyzer.start(inputSequence: inputs) }
             do {
                 for try await result in transcriber.results {
                     guard let self else { return }
+                    let start = result.range.start.seconds.isFinite ? result.range.start.seconds : 0
                     let text = String(result.text.characters)
                     if result.isFinal {
-                        self.settled.append(text)
-                        self.pending = ""
+                        self.settled.append((start, text))
+                        self.pending = nil
                     } else {
-                        self.pending = text
+                        self.pending = (start, text)
                     }
-                    onHeard(self)
+                    self.onHeard()
                 }
             } catch {}
         }
     }
 
-    func finish() async -> [String] {
-        engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
+    func hear(_ buffer: AVAudioPCMBuffer) {
+        if let converted = convert(buffer, with: converter) {
+            feed.yield(AnalyzerInput(buffer: converted))
+        }
+    }
+
+    func finish() async {
         feed.finish()
         try? await analyzer.finalizeAndFinishThroughEndOfInput()
         await results?.value
+    }
+
+    func cancel() {
+        feed.finish()
+        results?.cancel()
+        Task { await analyzer.cancelAndFinishNow() }
+    }
+}
+
+@MainActor
+final class Listening {
+    let both: Bool
+    private let engine: AVAudioEngine?
+    private let ears: [Ear]
+    private let onLevel: (CGFloat) -> Void
+    private var inputDone = false
+    private var ended: CheckedContinuation<Void, Never>?
+
+    var settled: [String] {
+        ears.flatMap(\.settled).sorted { $0.start < $1.start }.map(\.text)
+    }
+
+    var pending: String {
+        ears.compactMap(\.pending).sorted { $0.start < $1.start }.map(\.text).joined(separator: " ")
+    }
+
+    init(locale: Locale, format: AVAudioFormat, both: Bool, onHeard: @escaping (Listening) -> Void, onLevel: @escaping (CGFloat) -> Void) throws {
+        self.both = both
+        self.onLevel = onLevel
+        if both {
+            engine = nil
+            ears = try [Ear(locale: locale, from: pipeFormat, to: format), Ear(locale: locale, from: pipeFormat, to: format)]
+        } else {
+            let engine = AVAudioEngine()
+            let micFormat = engine.inputNode.outputFormat(forBus: 0)
+            guard micFormat.sampleRate > 0 else {
+                throw NSError(domain: "aube", code: 1, userInfo: [NSLocalizedDescriptionKey: "No microphone found."])
+            }
+            let ear = try Ear(locale: locale, from: micFormat, to: format)
+            Listening.tap(engine, format: micFormat, into: ear, onLevel: onLevel)
+            try engine.start()
+            self.engine = engine
+            ears = [ear]
+        }
+        for ear in ears {
+            ear.onHeard = { [weak self] in
+                if let self { onHeard(self) }
+            }
+        }
+        if both { emit(Capture(capture: true)) }
+    }
+
+    nonisolated static func tap(_ engine: AVAudioEngine, format: AVAudioFormat, into ear: Ear, onLevel: @escaping (CGFloat) -> Void) {
+        engine.inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
+            if let level = level(of: buffer) {
+                DispatchQueue.main.async { onLevel(level) }
+            }
+            ear.hear(buffer)
+        }
+    }
+
+    func hear(_ kind: UInt8, _ samples: [Float]) {
+        guard both, Int(kind) < ears.count, !samples.isEmpty,
+              let buffer = AVAudioPCMBuffer(pcmFormat: pipeFormat, frameCapacity: AVAudioFrameCount(samples.count))
+        else { return }
+        buffer.frameLength = AVAudioFrameCount(samples.count)
+        samples.withUnsafeBufferPointer { buffer.floatChannelData![0].update(from: $0.baseAddress!, count: samples.count) }
+        if kind == 0, let level = level(of: buffer) { onLevel(level) }
+        ears[Int(kind)].hear(buffer)
+    }
+
+    func inputEnded() {
+        inputDone = true
+        ended?.resume()
+        ended = nil
+    }
+
+    private func untilInputEnds() async {
+        if inputDone { return }
+        await withCheckedContinuation { ended = $0 }
+    }
+
+    private func stopInput() {
+        if let engine {
+            engine.inputNode.removeTap(onBus: 0)
+            engine.stop()
+        }
+        if both { emit(Capture(capture: false)) }
+    }
+
+    func finish() async -> [String] {
+        stopInput()
+        if both {
+            _ = await within(2) { await self.untilInputEnds(); return true }
+        }
+        for ear in ears { await ear.finish() }
+        let settled = settled
         return settled.isEmpty ? [pending] : settled
     }
 
     func cancel() {
-        engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
-        feed.finish()
-        results?.cancel()
-        Task { await analyzer.cancelAndFinishNow() }
+        stopInput()
+        ears.forEach { $0.cancel() }
     }
 }
 
@@ -484,6 +589,9 @@ final class Dictation {
     var shown = ""
     var target = ""
     var typing: Timer?
+    var piped: [Listening] = []
+
+    var systemModifier: NSEvent.ModifierFlags { key == .rightCommand ? .option : .command }
     var liveTidy: Task<Void, Never>?
     var tidiedLive: (from: String, to: String)?
 
@@ -590,6 +698,7 @@ final class Dictation {
     }
 
     func flagsChanged(_ event: NSEvent) {
+        if event.modifierFlags.contains(systemModifier), listening != nil { addSystemAudio() }
         guard event.keyCode == key.code else { return }
         if event.modifierFlags.contains(key.flag) {
             begin()
@@ -623,17 +732,7 @@ final class Dictation {
         liveTidy?.cancel()
         liveTidy = nil
         tidiedLive = nil
-        do {
-            listening = try Listening(
-                locale: locale,
-                format: format,
-                onHeard: { [weak self] listening in self?.heard(listening) },
-                onLevel: { [weak self] level in self?.notch.overlay.hear(level) }
-            )
-        } catch {
-            status.error = error.localizedDescription
-            return report()
-        }
+        guard listen(format: format, both: NSEvent.modifierFlags.contains(systemModifier)) else { return }
         if live { return }
         if tidies, case .apple = engine {
             LanguageModelSession(instructions: tidyInstructions).prewarm()
@@ -649,6 +748,45 @@ final class Dictation {
         }
         revealing = reveal
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: reveal)
+    }
+
+    func listen(format: AVAudioFormat, both: Bool) -> Bool {
+        notch.overlay.both = both
+        do {
+            let listening = try Listening(
+                locale: locale,
+                format: format,
+                both: both,
+                onHeard: { [weak self] listening in
+                    if self?.listening === listening { self?.heard(listening) }
+                },
+                onLevel: { [weak self] level in self?.notch.overlay.hear(level) }
+            )
+            self.listening = listening
+            if both { piped.append(listening) }
+            return true
+        } catch {
+            status.error = error.localizedDescription
+            report()
+            return false
+        }
+    }
+
+    func addSystemAudio() {
+        guard let listening, !listening.both, !finishing, let format,
+              listening.settled.isEmpty, listening.pending.isEmpty
+        else { return }
+        listening.cancel()
+        self.listening = nil
+        if !listen(format: format, both: true) { abandon() }
+    }
+
+    func received(_ kind: UInt8, _ samples: [Float]) {
+        if kind == endOfAudio {
+            if !piped.isEmpty { piped.removeFirst().inputEnded() }
+        } else {
+            piped.first?.hear(kind, samples)
+        }
     }
 
     func written(_ chunks: [String]) -> String {
@@ -885,8 +1023,25 @@ guard let key = argument("--key").flatMap(TalkKey.init(rawValue:)) else {
     exit(1)
 }
 
+let (pipedAudio, pipeFeed) = AsyncStream<(UInt8, [Float])>.makeStream()
+
 Thread.detachNewThread {
-    while FileHandle.standardInput.availableData.count > 0 {}
+    func fill(_ bytes: UnsafeMutableRawBufferPointer) -> Bool {
+        var got = 0
+        while got < bytes.count {
+            let read = fread(bytes.baseAddress! + got, 1, bytes.count - got, stdin)
+            if read == 0 { return false }
+            got += read
+        }
+        return true
+    }
+    var header = [UInt8](repeating: 0, count: 5)
+    while header.withUnsafeMutableBytes(fill) {
+        let count = header[1...4].reversed().reduce(0) { $0 << 8 | Int($1) }
+        var samples = [Float](repeating: 0, count: count)
+        guard samples.withUnsafeMutableBytes(fill) else { break }
+        pipeFeed.yield((header[0], samples))
+    }
     exit(0)
 }
 
@@ -902,5 +1057,8 @@ MainActor.assumeIsolated {
     )
     let askForAccess = CommandLine.arguments.contains("--ask-for-access")
     Task { await dictation.prepare(language: argument("--language"), askForAccess: askForAccess) }
+    Task { @MainActor in
+        for await (kind, samples) in pipedAudio { dictation.received(kind, samples) }
+    }
     app.run()
 }
