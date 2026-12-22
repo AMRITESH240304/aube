@@ -306,6 +306,30 @@ fn default_output_id(host: &cpal::Host) -> Option<cpal::DeviceId> {
         .and_then(|device| device.id().ok())
 }
 
+pub fn listen(app: &AppHandle, stop: &AtomicBool, mut hear: impl FnMut(&[[f32; 2]])) -> Result<()> {
+    let shared = Arc::new(Shared::default());
+    let host = cpal::default_host();
+    let (tx, rx) = mpsc::channel();
+    let (mut mic, mic_rate) = Microphone::open(&host, app, &tx, &shared)?;
+    let mut mixer = Mixer::new(mic_rate, None);
+    let mut system = SystemAudio::open(&host, &tx, &shared, &mut mixer);
+    while !stop.load(Relaxed) {
+        mic.follow(&host, app, &tx, &shared, &mut mixer);
+        system.follow_default_output(&host, &tx, &shared, &mut mixer);
+        let received = rx.recv_timeout(Duration::from_millis(100)).into_iter();
+        for chunk in received.chain(rx.try_iter()) {
+            mixer.push(chunk);
+        }
+        hear(&mixer.drain(false));
+    }
+    drop((mic, system, tx));
+    for chunk in rx.try_iter() {
+        mixer.push(chunk);
+    }
+    hear(&mixer.drain(true));
+    Ok(())
+}
+
 fn record(
     app: AppHandle,
     id: String,

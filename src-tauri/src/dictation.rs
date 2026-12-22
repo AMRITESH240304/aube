@@ -1,19 +1,22 @@
 use std::{
-    io::{BufRead, BufReader},
-    process::{Child, Command, Stdio},
+    io::{BufRead, BufReader, Write},
+    process::{Child, ChildStdin, Command, Stdio},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
-        Mutex,
+        Arc, Mutex,
     },
-    thread,
+    thread::{self, JoinHandle},
 };
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 
-use crate::{err, library::Db, llm, stt, Result};
+use crate::{echo::Echo, err, library::Db, llm, recorder, stt, Result};
 
 const SETTINGS: &str = "dictation";
+const MIC: u8 = 0;
+const SYSTEM: u8 = 1;
+const END: u8 = 2;
 const OFF: &str = "off";
 const KEYS: [&str; 6] = [
     OFF,
@@ -96,6 +99,11 @@ pub struct Status {
     pub error: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct Capture {
+    capture: bool,
+}
+
 #[derive(Default)]
 pub struct Dictation {
     helper: Mutex<Option<Child>>,
@@ -156,9 +164,10 @@ pub fn start(app: &AppHandle) {
         Ok(helper) => helper,
         Err(e) => return failed(app, format!("Couldn't start push to talk: {e}")),
     };
-    let Some(stdout) = helper.stdout.take() else {
+    let (Some(stdout), Some(stdin)) = (helper.stdout.take(), helper.stdin.take()) else {
         return failed(app, "Couldn't start push to talk.".to_owned());
     };
+    let stdin = Arc::new(Mutex::new(stdin));
     let dictation = app.state::<Dictation>();
     let generation = dictation.generation.load(SeqCst);
     *dictation.helper.lock().unwrap() = Some(helper);
@@ -166,15 +175,36 @@ pub fn start(app: &AppHandle) {
     let app = app.clone();
     thread::spawn(move || {
         let current = || app.state::<Dictation>().generation.load(SeqCst) == generation;
+        let mut capturing: Option<(Arc<AtomicBool>, JoinHandle<()>)> = None;
         for line in BufReader::new(stdout)
             .lines()
             .map_while(std::io::Result::ok)
         {
+            if let Ok(Capture { capture }) = serde_json::from_str(&line) {
+                if let Some((stop, thread)) = capturing.take() {
+                    stop.store(true, SeqCst);
+                    if capture {
+                        let _ = thread.join();
+                    } else {
+                        capturing = Some((stop, thread));
+                    }
+                }
+                if capture {
+                    let stop = Arc::new(AtomicBool::new(false));
+                    let (app, flag, stdin) = (app.clone(), stop.clone(), stdin.clone());
+                    capturing = Some((stop, thread::spawn(move || listen(&app, &flag, &stdin))));
+                }
+                continue;
+            }
             if let Ok(status) = serde_json::from_str::<Status>(&line) {
                 if current() {
                     report(&app, Some(status));
                 }
             }
+        }
+        if let Some((stop, thread)) = capturing {
+            stop.store(true, SeqCst);
+            let _ = thread.join();
         }
         if current() {
             let stopped = app.state::<Dictation>().status.lock().unwrap().clone();
@@ -183,6 +213,33 @@ pub fn start(app: &AppHandle) {
             }
         }
     });
+}
+
+fn listen(app: &AppHandle, stop: &AtomicBool, stdin: &Mutex<ChildStdin>) {
+    let send = |kind, samples: &[f32]| stdin.lock().unwrap().write_all(&frame(kind, samples)).is_ok();
+    let mut echo = Echo::new();
+    let heard = recorder::listen(app, stop, |frames| {
+        if frames.is_empty() {
+            return;
+        }
+        let mic = echo.cancel(frames);
+        let system: Vec<f32> = frames.iter().map(|f| f[1]).collect();
+        if !(send(MIC, &mic) && send(SYSTEM, &system)) {
+            stop.store(true, SeqCst);
+        }
+    });
+    if let Err(e) = heard {
+        eprintln!("couldn't listen for push to talk: {e}");
+    }
+    send(END, &[]);
+}
+
+fn frame(kind: u8, samples: &[f32]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(5 + samples.len() * 4);
+    bytes.push(kind);
+    bytes.extend((samples.len() as u32).to_le_bytes());
+    bytes.extend(samples.iter().flat_map(|s| s.to_le_bytes()));
+    bytes
 }
 
 fn failed(app: &AppHandle, error: String) {

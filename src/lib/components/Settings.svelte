@@ -301,8 +301,9 @@
       <Mic class="size-4 text-blue-600" aria-hidden="true" />Push to talk
     </h3>
     <p class="mt-1 text-sm text-zinc-500">
-      Hold a key anywhere on your Mac and talk. What you say appears under the notch, and when you let go it's typed
-      into the app you're using.
+      Hold a key anywhere on your Mac and talk. What you say is typed into the text field you're in as you speak.
+      With no text field, it appears under the notch and is copied when you let go. Hold
+      <kbd class="font-sans">{dictation.settings.key === "right-command" ? "⌥" : "⌘"}</kbd> too to also hear system audio.
     </p>
   </div>
 

@@ -100,3 +100,12 @@ fn the_helpers_status_lines_are_read_as_status() {
     );
     assert_eq!(status.error, None);
 }
+
+#[test]
+fn audio_frames_carry_kind_count_then_little_endian_samples() {
+    assert_eq!(frame(END, &[]), vec![END, 0, 0, 0, 0]);
+    let bytes = frame(SYSTEM, &[1.0, -0.5]);
+    assert_eq!(&bytes[..5], &[SYSTEM, 2, 0, 0, 0]);
+    assert_eq!(&bytes[5..9], &1.0f32.to_le_bytes());
+    assert_eq!(&bytes[9..], &(-0.5f32).to_le_bytes());
+}
